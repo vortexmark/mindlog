@@ -147,8 +147,16 @@ def login(username: str, passphrase: str):
     if not hmac.compare_digest(verifier, _b(u["verifier"])):
         return None
     token = secrets.token_urlsafe(32)
+    _purge_expired()
     _sessions[token] = {"user_id": u["id"], "key": key, "expires": time.time() + SESSION_MINUTES * 60}
     return token
+
+
+def _purge_expired():
+    """Drops expired sessions (and the AES keys they hold) so memory does not grow with every login."""
+    now = time.time()
+    for t in [t for t, v in list(_sessions.items()) if v["expires"] < now]:
+        _sessions.pop(t, None)
 
 
 def session(token: str):

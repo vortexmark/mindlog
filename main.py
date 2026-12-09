@@ -129,17 +129,36 @@ def dashboard(entries: List[dict], weekly_goal: int, today: Optional[dt.date] = 
 
 # ----------------------------------------------------------------------------- web API
 try:
-    from fastapi import Depends, FastAPI, Header, HTTPException
+    from fastapi import Depends, FastAPI, Header, HTTPException, Request
     from fastapi.responses import FileResponse
     from pydantic import BaseModel, Field
     import store
+    import security as sec
     FASTAPI = True
 except ImportError:
     FASTAPI = False
 
 if FASTAPI:
-    app = FastAPI(title="MindLog", version="2.1.0", description=R.DISCLAIMER)
+    # Interactive API docs are handy locally but advertise every endpoint in production.
+    # They are off on Render (which sets RENDER) unless MINDLOG_DOCS=1; MINDLOG_DOCS=0 turns them off anywhere.
+    _docs = os.environ.get("MINDLOG_DOCS", "0" if os.environ.get("RENDER") else "1") == "1"
+    app = FastAPI(title="MindLog", version="2.1.1", description=R.DISCLAIMER,
+                  docs_url="/docs" if _docs else None, redoc_url=None, openapi_url="/openapi.json" if _docs else None)
     store.init()
+
+    with open(os.path.join(HERE, "static", "index.html"), encoding="utf-8") as _f:
+        _CSP = sec.build_csp(_f.read())
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        if not request.url.path.startswith(("/docs", "/openapi.json")):   # Swagger UI loads its own CDN scripts
+            https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+            for k, v in sec.security_headers(_CSP, https).items():
+                response.headers.setdefault(k, v)
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")     # journal data must not sit in shared caches
+        return response
 
     class Credentials(BaseModel):
         username: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9_.-]+$")
@@ -171,7 +190,7 @@ if FASTAPI:
         research_consent: Optional[bool] = None
 
     class Passphrase(BaseModel):
-        passphrase: str
+        passphrase: str = Field(min_length=1, max_length=200)   # bounded: scrypt on huge input is a cheap DoS
 
     def current(authorization: str = Header(default="")):
         s = store.session(authorization.removeprefix("Bearer ").strip())
@@ -193,12 +212,14 @@ if FASTAPI:
         return {"en": en, "sw": sw, "tags": TAGS, "helplines": R.HELPLINES, "disclaimer": R.DISCLAIMER}
 
     @app.post("/api/analyze")
-    def analyze_only(req: AnalyzeIn):
+    def analyze_only(req: AnalyzeIn, request: Request):
         """Stateless analysis. Nothing is stored."""
+        sec.enforce(sec.ANALYZE_PER_IP, sec.client_ip(request))
         return analyze(req.text, req.mood, req.reply_language)
 
     @app.post("/api/register")
-    def register(req: Registration):
+    def register(req: Registration, request: Request):
+        sec.enforce(sec.AUTH_PER_IP, sec.client_ip(request))
         if not req.consent:
             raise HTTPException(400, "MindLog can only store your entries with your consent.")
         token = store.register(req.username, req.passphrase, req.research_consent)
@@ -207,10 +228,14 @@ if FASTAPI:
         return {"token": token}
 
     @app.post("/api/login")
-    def login(req: Credentials):
+    def login(req: Credentials, request: Request):
+        sec.enforce(sec.AUTH_PER_IP, sec.client_ip(request))
+        user_key = "user:" + req.username.strip().lower()
+        sec.enforce(sec.LOGIN_PER_USER, user_key)          # stops guessing one account from many IPs
         token = store.login(req.username, req.passphrase)
         if not token:
             raise HTTPException(401, "Wrong username or passphrase.")
+        sec.LOGIN_PER_USER.reset(user_key)
         return {"token": token}
 
     @app.post("/api/logout")
@@ -275,8 +300,13 @@ if FASTAPI:
     @app.post("/api/demo")
     def demo(s=Depends(current)):
         """Fills the account with 24 sample entries over the last 30 days so the dashboard can be shown. Marked as demo."""
-        rows = list(csv.DictReader(open(os.path.join(HERE, "demo_entries.csv"), encoding="utf-8")))
-        rng = random.Random(7)
+        path = os.path.join(HERE, "demo_entries.csv")
+        if not os.path.exists(path):
+            raise HTTPException(404, "Demo data is not installed on this server.")
+        with open(path, encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        # A fixed seed keeps the sample month the same on every run; this randomness is not used for security.
+        rng = random.Random(7)  # nosec B311
         rng.shuffle(rows)
         skipped = set(rng.sample(range(1, 30), 6))
         day_offsets = [d for d in range(29, -1, -1) if d not in skipped][:24]
@@ -291,7 +321,8 @@ if FASTAPI:
         return {"added": len(day_offsets)}
 
     @app.delete("/api/account")
-    def delete_account(req: Passphrase, s=Depends(current)):
+    def delete_account(req: Passphrase, request: Request, s=Depends(current)):
+        sec.enforce(sec.AUTH_PER_IP, sec.client_ip(request))
         if not store.check_passphrase(s["user_id"], req.passphrase):
             raise HTTPException(401, "Wrong passphrase.")
         store.delete_account(s)

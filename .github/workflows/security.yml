@@ -1,0 +1,50 @@
+# Runs on every push and pull request. A failing step blocks the merge.
+name: security
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"   # weekly, to catch newly published CVEs in dependencies
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pytest httpx
+      - name: Security regression tests
+        run: pytest -q
+
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install bandit semgrep
+      - name: Bandit (Python security linter)
+        # B608 is skipped on purpose: store.py builds SQL with f-strings only to insert the
+        # driver's placeholder ("?" or "%s"); every value is passed as a bound parameter.
+        run: bandit -r . -x ./tests --skip B608 -ll
+      - name: Semgrep (Python, FastAPI and secrets rules)
+        run: semgrep scan --config p/python --config p/fastapi --config p/secrets --error --metrics=off
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      - name: Known-vulnerable dependencies (pip-audit / OSV)
+        run: pip-audit -r requirements.txt --strict

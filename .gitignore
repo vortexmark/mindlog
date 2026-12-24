@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+mindlog.db
+.pytest_cache/
+.env
+.env.*
+!.env.example
